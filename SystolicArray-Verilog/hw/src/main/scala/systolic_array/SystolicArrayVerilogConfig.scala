@@ -60,11 +60,11 @@ class SystolicArrayVerilogConfig(nCores: Int)
           ),
           ReadChannelConfig(
             "activations",
-            ???
+            dataBytes = Constants.data_width_bytes * Constants.systolic_array_dim
           ),
           WriteChannelConfig(
             "vec_out",
-            ???
+            dataBytes = Constants.data_width_bytes * Constants.systolic_array_dim
           )
         )
       )

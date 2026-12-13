@@ -18,6 +18,7 @@ lazy val root = {
       // (vector_add/project/target/) is left as-is — small, sbt-managed.
       target := baseDirectory.value / "target" / ".sbt",
       Compile / unmanagedSourceDirectories := Seq(baseDirectory.value / "hw"),
+      Compile / unmanagedSources / excludeFilter := HiddenFileFilter || "*Solution.scala",
       Test / unmanagedSourceDirectories := Seq.empty,
       Compile / mainClass := Some("beethoven.cli.Run"),
       libraryDependencies += "org.chipsalliance" %% "chisel" % chiselVersion,
