@@ -1,0 +1,25 @@
+# Beethoven project manifest for the BitNet b1.58 zero-DSP ternary GEMV backport.
+
+[project]
+name = "bitnet_b158"
+
+[hardware]
+src-dir = "hw"
+
+[hardware.beethoven-hardware]
+version = "latest.integration"
+
+[software]
+src-dir = "sw"
+
+[platform]
+target = "aupzu3"
+simulator = "verilator"
+
+[platform.aupzu3]
+dram-size-gb = 8
+memory-channels = 1
+clock-rate-mhz = 100
+
+[build]
+output-dir = "target"
