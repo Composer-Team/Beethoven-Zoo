@@ -6,9 +6,10 @@ import systolic_array_verilog.Constants._
 import beethoven.Generation.CppGeneration
 import org.chipsalliance.cde.config.Parameters
 
+class SystolicArrayVerilog1 extends SystolicArrayVerilogConfig(1)
 class SystolicArrayVerilog4 extends SystolicArrayVerilogConfig(4)
 
-class SystolicArrayVerilogConfig(nCores: Int)
+abstract class SystolicArrayVerilogConfig(nCores: Int)
     extends AcceleratorConfig({(p: Parameters) => 
       CppGeneration.addPreprocessorDefinition(
         Seq(
@@ -73,7 +74,7 @@ class SystolicArrayVerilogConfig(nCores: Int)
 object SystolicArrayVerilogConfig {
   def main(args: Array[String]): Unit = {
     val buildMode = BuildMode.Simulation
-    val config = new SystolicArrayVerilogConfig(1)
+    val config = new SystolicArrayVerilog1
     BeethovenBuild.run(
       config = config,
       platform = new AWSF2Platform,

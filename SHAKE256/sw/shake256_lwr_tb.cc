@@ -1,5 +1,11 @@
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <string>
 #include <vector>
 #include <beethoven/fpga_handle.h>
 #include <beethoven_hardware.h>
@@ -17,7 +23,7 @@ using namespace beethoven;
 //   4. Accumulate dot product <a, sk> over Z (sk binary).
 //   5. Apply LWR rounding to Z_P.
 static void shake256_lwr_ref(const uint8_t *nonce_bytes, const uint8_t *sk_bytes,
-                              int count, int *prf_out)
+                              int count, int *prf_out, bool quiet = false)
 {
     const int N_LWR = SHAKE256_LWR_N_LWR;     // 445
     const int N = SHAKE256_LWR_N;             // 2048
@@ -79,11 +85,176 @@ static void shake256_lwr_ref(const uint8_t *nonce_bytes, const uint8_t *sk_bytes
         prf_out[v] = msb ? (P - rounded) & 0xF : rounded;
     }
 
-    printf("Reference generated %d PRF outputs\n", count);
+    if (!quiet)
+        printf("Reference generated %d PRF outputs\n", count);
 }
 
-int main() {
+static int verify_outputs(const uint8_t *output, const int *expected, int count, bool quiet = false) {
+    int out_bytes = count / 2;
+    int errors = 0;
+    for (int i = 0; i < out_bytes; i++) {
+        int hw0 = output[i] & 0xF;
+        int hw1 = (output[i] >> 4) & 0xF;
+        int idx0 = 2 * i, idx1 = 2 * i + 1;
+        if (hw0 != expected[idx0]) {
+            if (!quiet && errors < 16)
+                printf("PRF[%d] mismatch: hw=%d ref=%d\n", idx0, hw0, expected[idx0]);
+            errors++;
+        }
+        if (hw1 != expected[idx1]) {
+            if (!quiet && errors < 16)
+                printf("PRF[%d] mismatch: hw=%d ref=%d\n", idx1, hw1, expected[idx1]);
+            errors++;
+        }
+    }
+    return errors;
+}
+
+struct LatencyStats {
+    double min_us;
+    double median_us;
+    double mean_us;
+    double max_us;
+};
+
+static LatencyStats compute_stats(std::vector<double> samples) {
+    std::sort(samples.begin(), samples.end());
+    double sum = std::accumulate(samples.begin(), samples.end(), 0.0);
+    double med = samples.size() % 2 == 1
+                     ? samples[samples.size() / 2]
+                     : 0.5 * (samples[samples.size() / 2 - 1] + samples[samples.size() / 2]);
+    return {samples.front(), med, sum / (double)samples.size(), samples.back()};
+}
+
+static int run_benchmark(fpga_handle_t &handle, const std::vector<int> &counts, int warmup, int iters) {
+    using clock = std::chrono::steady_clock;
+
+    auto nonce_buf = handle.malloc(SHAKE256_LWR_NONCE_BYTES);
+    auto sk_buf = handle.malloc(SHAKE256_LWR_SK_BYTES);
+    auto out_buf = handle.malloc(SHAKE256_LWR_MAX_COUNT / 2);
+
+    auto nonce_host = (uint8_t *)nonce_buf.getHostAddr();
+    auto sk_host = (uint8_t *)sk_buf.getHostAddr();
+    auto out_host = (uint8_t *)out_buf.getHostAddr();
+
+    for (int i = 0; i < SHAKE256_LWR_NONCE_BYTES; i++) nonce_host[i] = (uint8_t)(i + 1);
+    for (int i = 0; i < SHAKE256_LWR_SK_BYTES; i++) sk_host[i] = 0x55;
+
+    printf("BENCH_HEADER count iters warmup e2e_median_us e2e_min_us e2e_mean_us e2e_max_us cmd_median_us cmd_min_us cpu_ref_us status\n");
+    int total_errors = 0;
+
+    for (int count : counts) {
+        if (count <= 0 || (count % 2) != 0 || count > SHAKE256_LWR_MAX_COUNT) {
+            printf("Invalid count %d (must be even and <= %d)\n", count, SHAKE256_LWR_MAX_COUNT);
+            return 1;
+        }
+        std::vector<int> expected(count);
+        auto t_ref0 = clock::now();
+        shake256_lwr_ref(nonce_host, sk_host, count, expected.data(), true);
+        auto t_ref1 = clock::now();
+        double cpu_ref_us = std::chrono::duration<double, std::micro>(t_ref1 - t_ref0).count();
+
+        // Warmup + correctness check
+        for (int w = 0; w < warmup; w++) {
+            std::memset(out_host, 0, count / 2);
+            handle.copy_to_fpga(out_buf);
+            handle.copy_to_fpga(nonce_buf);
+            handle.copy_to_fpga(sk_buf);
+            SHAKE256LWRCore::shake256_lwr(0,
+                count,
+                nonce_buf.getFpgaAddr(),
+                out_buf.getFpgaAddr(),
+                sk_buf.getFpgaAddr()
+            ).get();
+            handle.copy_from_fpga(out_buf);
+        }
+        int errors = verify_outputs(out_host, expected.data(), count);
+        total_errors += errors;
+
+        // End-to-end timed iterations (copy_to_fpga + submit/wait + copy_from_fpga)
+        std::vector<double> e2e_samples;
+        e2e_samples.reserve(iters);
+        for (int it = 0; it < iters; it++) {
+            auto t0 = clock::now();
+            handle.copy_to_fpga(nonce_buf);
+            handle.copy_to_fpga(sk_buf);
+            SHAKE256LWRCore::shake256_lwr(0,
+                count,
+                nonce_buf.getFpgaAddr(),
+                out_buf.getFpgaAddr(),
+                sk_buf.getFpgaAddr()
+            ).get();
+            handle.copy_from_fpga(out_buf);
+            auto t1 = clock::now();
+            e2e_samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        errors += verify_outputs(out_host, expected.data(), count);
+        total_errors += errors;
+
+        // Command-only timed iterations (submit/wait only, inputs already synced)
+        handle.copy_to_fpga(nonce_buf);
+        handle.copy_to_fpga(sk_buf);
+        std::vector<double> cmd_samples;
+        cmd_samples.reserve(iters);
+        for (int it = 0; it < iters; it++) {
+            auto t0 = clock::now();
+            SHAKE256LWRCore::shake256_lwr(0,
+                count,
+                nonce_buf.getFpgaAddr(),
+                out_buf.getFpgaAddr(),
+                sk_buf.getFpgaAddr()
+            ).get();
+            auto t1 = clock::now();
+            cmd_samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        handle.copy_from_fpga(out_buf);
+        errors += verify_outputs(out_host, expected.data(), count);
+        total_errors += errors;
+
+        LatencyStats e2e = compute_stats(e2e_samples);
+        LatencyStats cmd = compute_stats(cmd_samples);
+        printf("BENCH count=%d iters=%d warmup=%d e2e_median_us=%.2f e2e_min_us=%.2f e2e_mean_us=%.2f e2e_max_us=%.2f cmd_median_us=%.2f cmd_min_us=%.2f cpu_ref_us=%.2f status=%s\n",
+               count, iters, warmup,
+               e2e.median_us, e2e.min_us, e2e.mean_us, e2e.max_us,
+               cmd.median_us, cmd.min_us, cpu_ref_us,
+               errors == 0 ? "PASS" : "FAIL");
+    }
+
+    return total_errors == 0 ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    bool bench = false;
+    int iters = 20;
+    int warmup = 2;
+    std::vector<int> counts = {16, 64, 256, 1024};
+
+    for (int i = 1; i < argc; i++) {
+        if (std::strcmp(argv[i], "--bench") == 0) {
+            bench = true;
+        } else if (std::strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
+            iters = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) {
+            warmup = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--counts") == 0 && i + 1 < argc) {
+            counts.clear();
+            std::string s(argv[++i]);
+            size_t pos = 0;
+            while (pos < s.size()) {
+                size_t comma = s.find(',', pos);
+                std::string tok = (comma == std::string::npos) ? s.substr(pos) : s.substr(pos, comma - pos);
+                if (!tok.empty()) counts.push_back(std::atoi(tok.c_str()));
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        }
+    }
+
     fpga_handle_t handle;
+
+    if (bench) {
+        return run_benchmark(handle, counts, warmup, iters);
+    }
 
     const int count = 16; // must be even
     const int out_bytes = count / 2; // 2 nibbles packed per byte
@@ -118,20 +289,7 @@ int main() {
 
     // Verify: unpack 4-bit nibbles (lower nibble = first PRF output)
     auto output = (uint8_t *)out_buf.getHostAddr();
-    int errors = 0;
-    for (int i = 0; i < out_bytes; i++) {
-        int hw0 = output[i] & 0xF;
-        int hw1 = (output[i] >> 4) & 0xF;
-        int idx0 = 2 * i, idx1 = 2 * i + 1;
-        if (hw0 != expected[idx0]) {
-            printf("PRF[%d] mismatch: hw=%d ref=%d\n", idx0, hw0, expected[idx0]);
-            errors++;
-        }
-        if (hw1 != expected[idx1]) {
-            printf("PRF[%d] mismatch: hw=%d ref=%d\n", idx1, hw1, expected[idx1]);
-            errors++;
-        }
-    }
+    int errors = verify_outputs(output, expected, count);
 
     if (errors == 0)
         printf("OK: all %d PRF outputs match\n", count);

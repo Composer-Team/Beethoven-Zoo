@@ -1,16 +1,24 @@
 #include <beethoven/fpga_handle.h>
 #include <beethoven_hardware.h>
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
+#include <optional>
+#include <string>
+#include <vector>
 
 using namespace beethoven;
 
 namespace {
 constexpr int kInnerDimension = 16;
 constexpr int kLargeInnerDimension = 64;
+constexpr int kMaxInnerDimension = 512;
 constexpr int kMagnitudeMask = (1 << (DATA_WIDTH_BYTES * 8 - 1)) - 1;
 constexpr int kSignBit = 1 << (DATA_WIDTH_BYTES * 8 - 1);
 
@@ -141,13 +149,279 @@ int check_outputs(const int16_t *host_out, const int16_t *expected, const char *
   }
   return errors;
 }
+
+struct LatencyStats {
+  double min_us;
+  double median_us;
+  double mean_us;
+  double max_us;
+};
+
+LatencyStats compute_stats(std::vector<double> samples) {
+  std::sort(samples.begin(), samples.end());
+  const double sum = std::accumulate(samples.begin(), samples.end(), 0.0);
+  const double med = (samples.size() % 2 == 1)
+                         ? samples[samples.size() / 2]
+                         : 0.5 * (samples[samples.size() / 2 - 1] + samples[samples.size() / 2]);
+  return {samples.front(), med, sum / static_cast<double>(samples.size()), samples.back()};
+}
+
+int run_benchmark(fpga_handle_t &handle,
+                  const std::vector<int> &dims,
+                  int warmup,
+                  int iters,
+                  int cores) {
+  using clock = std::chrono::steady_clock;
+
+  if (cores < 1 || iters < 1 || warmup < 0) {
+    std::printf("[FAIL] invalid bench args: cores=%d iters=%d warmup=%d\n", cores, iters, warmup);
+    return 1;
+  }
+
+  const size_t mat_bytes = sizeof(int16_t) * SYSTOLIC_ARRAY_DIM * kMaxInnerDimension;
+  const size_t out_bytes = sizeof(int16_t) * SYSTOLIC_ARRAY_DIM * SYSTOLIC_ARRAY_DIM;
+
+  // Note: legacy libbeethoven's remote_ptr lacks a move constructor and has a
+  // refcount bug on copy-construction, so default-construct and move-assign
+  // (which invokes operator=(remote_ptr&&) safely).
+  std::vector<remote_ptr> act_bufs(cores);
+  std::vector<remote_ptr> wgt_bufs(cores);
+  std::vector<remote_ptr> out_bufs(cores);
+
+  std::vector<int16_t *> host_acts(cores, nullptr);
+  std::vector<int16_t *> host_wgts(cores, nullptr);
+  std::vector<int16_t *> host_outs(cores, nullptr);
+
+  for (int c = 0; c < cores; ++c) {
+    act_bufs[c] = handle.malloc(mat_bytes);
+    wgt_bufs[c] = handle.malloc(mat_bytes);
+    out_bufs[c] = handle.malloc(out_bytes);
+    host_acts[c] = static_cast<int16_t *>(act_bufs[c].getHostAddr());
+    host_wgts[c] = static_cast<int16_t *>(wgt_bufs[c].getHostAddr());
+    host_outs[c] = static_cast<int16_t *>(out_bufs[c].getHostAddr());
+  }
+
+  std::printf("BENCH_HEADER K cores iters warmup "
+              "reuse_e2e_median_us reuse_e2e_min_us reuse_e2e_mean_us "
+              "full_e2e_median_us full_e2e_min_us full_e2e_mean_us "
+              "cpu_ref_us status\n");
+
+  int total_errors = 0;
+
+  for (int k : dims) {
+    if (k <= 0 || k > kMaxInnerDimension) {
+      std::printf("[FAIL] invalid inner dimension K=%d (must be in 1..%d)\n", k, kMaxInnerDimension);
+      return 1;
+    }
+
+    std::vector<std::array<int16_t, SYSTOLIC_ARRAY_DIM * SYSTOLIC_ARRAY_DIM>> expected(cores);
+    for (int c = 0; c < cores; ++c) {
+      fill_signed_matrix(host_acts[c], k, 1 + 2 * c);
+      fill_signed_matrix(host_wgts[c], k, 2 + 2 * c);
+      compute_expected(host_acts[c], host_wgts[c], k, expected[c].data());
+    }
+
+    // Time single-core CPU reference (median of 5 runs)
+    std::vector<double> cpu_samples;
+    cpu_samples.reserve(5);
+    std::array<int16_t, SYSTOLIC_ARRAY_DIM * SYSTOLIC_ARRAY_DIM> cpu_tmp = {};
+    for (int r = 0; r < 5; ++r) {
+      auto tr0 = clock::now();
+      compute_expected(host_acts[0], host_wgts[0], k, cpu_tmp.data());
+      auto tr1 = clock::now();
+      cpu_samples.push_back(std::chrono::duration<double, std::micro>(tr1 - tr0).count());
+    }
+    const double cpu_ref_us = compute_stats(cpu_samples).median_us;
+
+    int k_errors = 0;
+
+    // --- 1) Weight-reuse matmul e2e: init_weights once, then warmup + timed matmul e2e ---
+    for (int c = 0; c < cores; ++c) {
+      // ARM64 dc civac rule: flush zeroed output buffer to DRAM before FPGA DMA writes
+      std::memset(host_outs[c], 0, out_bytes);
+      handle.copy_to_fpga(out_bufs[c]);
+      handle.copy_to_fpga(wgt_bufs[c]);
+    }
+    {
+      std::vector<response_handle<bool>> init_handles;
+      init_handles.reserve(cores);
+      for (int c = 0; c < cores; ++c) {
+        init_handles.push_back(SystolicArrayCore::init_weights(static_cast<uint16_t>(c), k, wgt_bufs[c]));
+      }
+      for (auto &h : init_handles) {
+        h.get();
+      }
+    }
+
+    auto run_reuse_once = [&]() {
+      for (int c = 0; c < cores; ++c) {
+        handle.copy_to_fpga(act_bufs[c]);
+      }
+      std::vector<response_handle<bool>> matmul_handles;
+      matmul_handles.reserve(cores);
+      for (int c = 0; c < cores; ++c) {
+        matmul_handles.push_back(
+            SystolicArrayCore::matmul(static_cast<uint16_t>(c), act_bufs[c], k, out_bufs[c]));
+      }
+      for (auto &h : matmul_handles) {
+        h.get();
+      }
+      for (int c = 0; c < cores; ++c) {
+        handle.copy_from_fpga(out_bufs[c]);
+      }
+    };
+
+    for (int w = 0; w < warmup; ++w) {
+      run_reuse_once();
+    }
+    for (int c = 0; c < cores; ++c) {
+      char label[64];
+      std::snprintf(label, sizeof(label), "bench_reuse_warmup_k%d_c%d", k, c);
+      k_errors += check_outputs(host_outs[c], expected[c].data(), label);
+    }
+
+    std::vector<double> reuse_samples;
+    reuse_samples.reserve(iters);
+    for (int it = 0; it < iters; ++it) {
+      auto t0 = clock::now();
+      run_reuse_once();
+      auto t1 = clock::now();
+      reuse_samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    }
+    for (int c = 0; c < cores; ++c) {
+      char label[64];
+      std::snprintf(label, sizeof(label), "bench_reuse_k%d_c%d", k, c);
+      k_errors += check_outputs(host_outs[c], expected[c].data(), label);
+    }
+
+    // --- 2) Full init_weights + matmul e2e ---
+    for (int c = 0; c < cores; ++c) {
+      std::memset(host_outs[c], 0, out_bytes);
+      handle.copy_to_fpga(out_bufs[c]);
+    }
+
+    auto run_full_once = [&]() {
+      for (int c = 0; c < cores; ++c) {
+        handle.copy_to_fpga(wgt_bufs[c]);
+        handle.copy_to_fpga(act_bufs[c]);
+      }
+      std::vector<response_handle<bool>> init_handles;
+      init_handles.reserve(cores);
+      for (int c = 0; c < cores; ++c) {
+        init_handles.push_back(SystolicArrayCore::init_weights(static_cast<uint16_t>(c), k, wgt_bufs[c]));
+      }
+      for (auto &h : init_handles) {
+        h.get();
+      }
+      std::vector<response_handle<bool>> matmul_handles;
+      matmul_handles.reserve(cores);
+      for (int c = 0; c < cores; ++c) {
+        matmul_handles.push_back(
+            SystolicArrayCore::matmul(static_cast<uint16_t>(c), act_bufs[c], k, out_bufs[c]));
+      }
+      for (auto &h : matmul_handles) {
+        h.get();
+      }
+      for (int c = 0; c < cores; ++c) {
+        handle.copy_from_fpga(out_bufs[c]);
+      }
+    };
+
+    for (int w = 0; w < warmup; ++w) {
+      run_full_once();
+    }
+    for (int c = 0; c < cores; ++c) {
+      char label[64];
+      std::snprintf(label, sizeof(label), "bench_full_warmup_k%d_c%d", k, c);
+      k_errors += check_outputs(host_outs[c], expected[c].data(), label);
+    }
+
+    std::vector<double> full_samples;
+    full_samples.reserve(iters);
+    for (int it = 0; it < iters; ++it) {
+      auto t0 = clock::now();
+      run_full_once();
+      auto t1 = clock::now();
+      full_samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    }
+    for (int c = 0; c < cores; ++c) {
+      char label[64];
+      std::snprintf(label, sizeof(label), "bench_full_k%d_c%d", k, c);
+      k_errors += check_outputs(host_outs[c], expected[c].data(), label);
+    }
+
+    total_errors += k_errors;
+    const LatencyStats reuse_st = compute_stats(reuse_samples);
+    const LatencyStats full_st = compute_stats(full_samples);
+    std::printf("BENCH K=%d cores=%d iters=%d warmup=%d "
+                "reuse_e2e_median_us=%.2f reuse_e2e_min_us=%.2f reuse_e2e_mean_us=%.2f "
+                "full_e2e_median_us=%.2f full_e2e_min_us=%.2f full_e2e_mean_us=%.2f "
+                "cpu_ref_us=%.2f status=%s\n",
+                k,
+                cores,
+                iters,
+                warmup,
+                reuse_st.median_us,
+                reuse_st.min_us,
+                reuse_st.mean_us,
+                full_st.median_us,
+                full_st.min_us,
+                full_st.mean_us,
+                cpu_ref_us,
+                k_errors == 0 ? "PASS" : "FAIL");
+  }
+
+  return total_errors == 0 ? 0 : 1;
+}
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  bool bench = false;
+  int warmup = 2;
+  int iters = 20;
+  int cores = 1;
+  std::vector<int> dims = {16, 64, 256, 512};
+
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--bench") == 0) {
+      bench = true;
+    } else if (std::strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) {
+      warmup = std::atoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
+      iters = std::atoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--cores") == 0 && i + 1 < argc) {
+      cores = std::atoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--dims") == 0 && i + 1 < argc) {
+      dims.clear();
+      std::string s(argv[++i]);
+      size_t pos = 0;
+      while (pos < s.size()) {
+        size_t comma = s.find(',', pos);
+        std::string tok = (comma == std::string::npos) ? s.substr(pos) : s.substr(pos, comma - pos);
+        if (!tok.empty()) {
+          dims.push_back(std::atoi(tok.c_str()));
+        }
+        if (comma == std::string::npos) {
+          break;
+        }
+        pos = comma + 1;
+      }
+    } else {
+      std::printf("Unknown argument: %s\n", argv[i]);
+      return 1;
+    }
+  }
+
   fpga_handle_t handle;
   set_fpga_context(&handle);
 
   static_assert(DATA_WIDTH_BYTES == sizeof(int16_t), "testbench assumes 16-bit fixed-point data");
+
+  if (bench) {
+    const int rc = run_benchmark(handle, dims, warmup, iters, cores);
+    handle.shutdown();
+    return rc;
+  }
 
   auto activations = handle.malloc(sizeof(int16_t) * SYSTOLIC_ARRAY_DIM * kLargeInnerDimension);
   auto activations2 = handle.malloc(sizeof(int16_t) * SYSTOLIC_ARRAY_DIM * kLargeInnerDimension);
