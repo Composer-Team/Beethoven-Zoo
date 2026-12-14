@@ -126,21 +126,32 @@ static LatencyStats compute_stats(std::vector<double> samples) {
     return {samples.front(), med, sum / (double)samples.size(), samples.back()};
 }
 
-static int run_benchmark(fpga_handle_t &handle, const std::vector<int> &counts, int warmup, int iters) {
+static int run_benchmark(fpga_handle_t &handle, const std::vector<int> &counts, int warmup, int iters, int cores) {
     using clock = std::chrono::steady_clock;
 
-    auto nonce_buf = handle.malloc(SHAKE256_LWR_NONCE_BYTES);
-    auto sk_buf = handle.malloc(SHAKE256_LWR_SK_BYTES);
-    auto out_buf = handle.malloc(SHAKE256_LWR_MAX_COUNT / 2);
+    std::vector<remote_ptr> nonce_bufs(cores);
+    std::vector<remote_ptr> sk_bufs(cores);
+    std::vector<remote_ptr> out_bufs(cores);
+    std::vector<uint8_t *> nonce_hosts(cores);
+    std::vector<uint8_t *> sk_hosts(cores);
+    std::vector<uint8_t *> out_hosts(cores);
 
-    auto nonce_host = (uint8_t *)nonce_buf.getHostAddr();
-    auto sk_host = (uint8_t *)sk_buf.getHostAddr();
-    auto out_host = (uint8_t *)out_buf.getHostAddr();
+    for (int c = 0; c < cores; c++) {
+        nonce_bufs[c] = handle.malloc(SHAKE256_LWR_NONCE_BYTES);
+        sk_bufs[c] = handle.malloc(SHAKE256_LWR_SK_BYTES);
+        out_bufs[c] = handle.malloc(SHAKE256_LWR_MAX_COUNT / 2);
 
-    for (int i = 0; i < SHAKE256_LWR_NONCE_BYTES; i++) nonce_host[i] = (uint8_t)(i + 1);
-    for (int i = 0; i < SHAKE256_LWR_SK_BYTES; i++) sk_host[i] = 0x55;
+        nonce_hosts[c] = (uint8_t *)nonce_bufs[c].getHostAddr();
+        sk_hosts[c] = (uint8_t *)sk_bufs[c].getHostAddr();
+        out_hosts[c] = (uint8_t *)out_bufs[c].getHostAddr();
 
-    printf("BENCH_HEADER count iters warmup e2e_median_us e2e_min_us e2e_mean_us e2e_max_us cmd_median_us cmd_min_us cpu_ref_us status\n");
+        for (int i = 0; i < SHAKE256_LWR_NONCE_BYTES; i++)
+            nonce_hosts[c][i] = (uint8_t)(i + 1 + c * 17);
+        for (int i = 0; i < SHAKE256_LWR_SK_BYTES; i++)
+            sk_hosts[c][i] = (uint8_t)(0x55 ^ (c * 0x13));
+    }
+
+    printf("BENCH_HEADER count cores iters warmup e2e_median_us e2e_min_us e2e_mean_us e2e_max_us cmd_median_us cmd_min_us cpu_ref_us status\n");
     int total_errors = 0;
 
     for (int count : counts) {
@@ -148,27 +159,44 @@ static int run_benchmark(fpga_handle_t &handle, const std::vector<int> &counts, 
             printf("Invalid count %d (must be even and <= %d)\n", count, SHAKE256_LWR_MAX_COUNT);
             return 1;
         }
-        std::vector<int> expected(count);
+        std::vector<std::vector<int>> expected(cores, std::vector<int>(count));
         auto t_ref0 = clock::now();
-        shake256_lwr_ref(nonce_host, sk_host, count, expected.data(), true);
+        for (int c = 0; c < cores; c++) {
+            shake256_lwr_ref(nonce_hosts[c], sk_hosts[c], count, expected[c].data(), true);
+        }
         auto t_ref1 = clock::now();
         double cpu_ref_us = std::chrono::duration<double, std::micro>(t_ref1 - t_ref0).count();
 
+        auto launch_and_wait = [&]() {
+            std::vector<response_handle<bool>> handles;
+            handles.reserve(cores);
+            for (int c = 0; c < cores; c++) {
+                handles.push_back(SHAKE256LWRCore::shake256_lwr(
+                    static_cast<uint16_t>(c),
+                    count,
+                    nonce_bufs[c].getFpgaAddr(),
+                    out_bufs[c].getFpgaAddr(),
+                    sk_bufs[c].getFpgaAddr()
+                ));
+            }
+            for (auto &h : handles) h.get();
+        };
+
         // Warmup + correctness check
         for (int w = 0; w < warmup; w++) {
-            std::memset(out_host, 0, count / 2);
-            handle.copy_to_fpga(out_buf);
-            handle.copy_to_fpga(nonce_buf);
-            handle.copy_to_fpga(sk_buf);
-            SHAKE256LWRCore::shake256_lwr(0,
-                count,
-                nonce_buf.getFpgaAddr(),
-                out_buf.getFpgaAddr(),
-                sk_buf.getFpgaAddr()
-            ).get();
-            handle.copy_from_fpga(out_buf);
+            for (int c = 0; c < cores; c++) {
+                std::memset(out_hosts[c], 0, count / 2);
+                handle.copy_to_fpga(out_bufs[c]);
+                handle.copy_to_fpga(nonce_bufs[c]);
+                handle.copy_to_fpga(sk_bufs[c]);
+            }
+            launch_and_wait();
+            for (int c = 0; c < cores; c++) handle.copy_from_fpga(out_bufs[c]);
         }
-        int errors = verify_outputs(out_host, expected.data(), count);
+        int errors = 0;
+        for (int c = 0; c < cores; c++) {
+            errors += verify_outputs(out_hosts[c], expected[c].data(), count);
+        }
         total_errors += errors;
 
         // End-to-end timed iterations (copy_to_fpga + submit/wait + copy_from_fpga)
@@ -176,45 +204,43 @@ static int run_benchmark(fpga_handle_t &handle, const std::vector<int> &counts, 
         e2e_samples.reserve(iters);
         for (int it = 0; it < iters; it++) {
             auto t0 = clock::now();
-            handle.copy_to_fpga(nonce_buf);
-            handle.copy_to_fpga(sk_buf);
-            SHAKE256LWRCore::shake256_lwr(0,
-                count,
-                nonce_buf.getFpgaAddr(),
-                out_buf.getFpgaAddr(),
-                sk_buf.getFpgaAddr()
-            ).get();
-            handle.copy_from_fpga(out_buf);
+            for (int c = 0; c < cores; c++) {
+                handle.copy_to_fpga(nonce_bufs[c]);
+                handle.copy_to_fpga(sk_bufs[c]);
+            }
+            launch_and_wait();
+            for (int c = 0; c < cores; c++) handle.copy_from_fpga(out_bufs[c]);
             auto t1 = clock::now();
             e2e_samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
         }
-        errors += verify_outputs(out_host, expected.data(), count);
+        for (int c = 0; c < cores; c++) {
+            errors += verify_outputs(out_hosts[c], expected[c].data(), count);
+        }
         total_errors += errors;
 
         // Command-only timed iterations (submit/wait only, inputs already synced)
-        handle.copy_to_fpga(nonce_buf);
-        handle.copy_to_fpga(sk_buf);
+        for (int c = 0; c < cores; c++) {
+            handle.copy_to_fpga(nonce_bufs[c]);
+            handle.copy_to_fpga(sk_bufs[c]);
+        }
         std::vector<double> cmd_samples;
         cmd_samples.reserve(iters);
         for (int it = 0; it < iters; it++) {
             auto t0 = clock::now();
-            SHAKE256LWRCore::shake256_lwr(0,
-                count,
-                nonce_buf.getFpgaAddr(),
-                out_buf.getFpgaAddr(),
-                sk_buf.getFpgaAddr()
-            ).get();
+            launch_and_wait();
             auto t1 = clock::now();
             cmd_samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
         }
-        handle.copy_from_fpga(out_buf);
-        errors += verify_outputs(out_host, expected.data(), count);
+        for (int c = 0; c < cores; c++) handle.copy_from_fpga(out_bufs[c]);
+        for (int c = 0; c < cores; c++) {
+            errors += verify_outputs(out_hosts[c], expected[c].data(), count);
+        }
         total_errors += errors;
 
         LatencyStats e2e = compute_stats(e2e_samples);
         LatencyStats cmd = compute_stats(cmd_samples);
-        printf("BENCH count=%d iters=%d warmup=%d e2e_median_us=%.2f e2e_min_us=%.2f e2e_mean_us=%.2f e2e_max_us=%.2f cmd_median_us=%.2f cmd_min_us=%.2f cpu_ref_us=%.2f status=%s\n",
-               count, iters, warmup,
+        printf("BENCH count=%d cores=%d iters=%d warmup=%d e2e_median_us=%.2f e2e_min_us=%.2f e2e_mean_us=%.2f e2e_max_us=%.2f cmd_median_us=%.2f cmd_min_us=%.2f cpu_ref_us=%.2f status=%s\n",
+               count, cores, iters, warmup,
                e2e.median_us, e2e.min_us, e2e.mean_us, e2e.max_us,
                cmd.median_us, cmd.min_us, cpu_ref_us,
                errors == 0 ? "PASS" : "FAIL");
@@ -227,6 +253,7 @@ int main(int argc, char **argv) {
     bool bench = false;
     int iters = 20;
     int warmup = 2;
+    int cores = 1;
     std::vector<int> counts = {16, 64, 256, 1024};
 
     for (int i = 1; i < argc; i++) {
@@ -236,6 +263,8 @@ int main(int argc, char **argv) {
             iters = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) {
             warmup = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--cores") == 0 && i + 1 < argc) {
+            cores = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--counts") == 0 && i + 1 < argc) {
             counts.clear();
             std::string s(argv[++i]);
@@ -253,7 +282,7 @@ int main(int argc, char **argv) {
     fpga_handle_t handle;
 
     if (bench) {
-        return run_benchmark(handle, counts, warmup, iters);
+        return run_benchmark(handle, counts, warmup, iters, cores);
     }
 
     const int count = 16; // must be even

@@ -5,6 +5,7 @@ import beethoven.Generation.CppGeneration
 import shake256_lwr.SHAKE256LWRConstants._
 
 class SHAKE256LWRConfig extends AcceleratorConfig({
+  val nCores = sys.env.getOrElse("SHAKE256_NCORES", "1").toInt
   CppGeneration.addPreprocessorDefinition(
     Seq(
       ("SHAKE256_LWR_N_LWR", n_lwr),
@@ -13,7 +14,8 @@ class SHAKE256LWRConfig extends AcceleratorConfig({
       ("SHAKE256_LWR_NONCE_BYTES", nonce_bytes),
       ("SHAKE256_LWR_SK_BYTES", sk_bytes),
       ("SHAKE256_LWR_OUT_BYTES", out_bytes),
-      ("SHAKE256_LWR_MAX_COUNT", max_count)
+      ("SHAKE256_LWR_MAX_COUNT", max_count),
+      ("SHAKE256_LWR_NCORES", nCores)
     )
   )
 
@@ -21,7 +23,7 @@ class SHAKE256LWRConfig extends AcceleratorConfig({
 
   List(
     AcceleratorSystemConfig(
-      nCores = 1,
+      nCores = nCores,
       name = "SHAKE256LWRCore",
       moduleConstructor = new BlackboxBuilderCustom(
         Seq(
