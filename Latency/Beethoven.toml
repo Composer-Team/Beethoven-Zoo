@@ -1,0 +1,23 @@
+# Beethoven project manifest for the BitNet b1.58 zero-DSP ternary GEMV backport.
+
+[project]
+name = "latency"
+
+[hardware]
+src-dir = "hw"
+
+[hardware.beethoven-hardware]
+path = "../../Beethoven-Hardware"   # f2-eval: sibling checkout, see build.sbt
+
+[software]
+src-dir = "sw"
+
+[platform]
+target = "aws-f2"
+simulator = "verilator"
+
+[platform.aws-f2]
+
+
+[build]
+output-dir = "target"

@@ -7,19 +7,17 @@ name = "bitnet_b158"
 src-dir = "hw"
 
 [hardware.beethoven-hardware]
-version = "latest.integration"
+path = "../../Beethoven-Hardware"   # f2-eval: sibling checkout, see build.sbt
 
 [software]
 src-dir = "sw"
 
 [platform]
-target = "aupzu3"
+target = "aws-f2"
 simulator = "verilator"
 
-[platform.aupzu3]
-dram-size-gb = 8
-memory-channels = 1
-clock-rate-mhz = 100
+[platform.aws-f2]
+
 
 [build]
 output-dir = "target"
