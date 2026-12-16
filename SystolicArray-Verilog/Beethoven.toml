@@ -17,7 +17,8 @@ src-dir = "hw"
 ##   `path = "../Beethoven-Hardware"` to source-link a sibling checkout while
 ##                                    iterating on the framework
 [hardware.beethoven-hardware]
-version = "latest.integration"   # always resolves the newest published artifact
+# version = "latest.integration"
+path = "../../Beethoven-Hardware"   # f2-eval: sibling checkout, see build.sbt
 # version = "0.1.7-dev12"          # uncomment to pin to the version captured by `beethoven setup`
 # path = "../Beethoven-Hardware"   # uncomment to source-link a sibling checkout
 
@@ -28,16 +29,14 @@ src-dir = "sw"
 ## Deployment target. One of:
 ##   default | kria | kria2 | aupzu3 | aws-f1 | aws-f2 | u200
 ##
-target = "aupzu3"
+target = "aws-f2"
 simulator = "icarus"
 
 ## Platform-specific parameters. Only the table matching `platform.target` is
 ## read. The required keys depend on the chosen target — `aupzu3` needs at
 ## minimum `dram-size-gb` (the AUPZU3Platform constructor asserts 4 or 8).
-[platform.aupzu3]
-dram-size-gb = 4
-memory-channels = 1
-clock-rate-mhz = 100
+[platform.aws-f2]
+
 
 ## Build output directory.
 [build]
