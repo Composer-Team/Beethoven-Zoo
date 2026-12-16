@@ -38,7 +38,9 @@ localparam [1:0]
   ST_DRAIN = 2'd2,
   ST_SHIFT = 2'd3;
 
-localparam [19:0] DRAIN_CYCLES = 2 * SYSTOLIC_ARRAY_DIM;
+// One more step than the 2*DIM wavefront length, because the last beat enters
+// the mesh one cycle after it is accepted (input register `slot_*` below).
+localparam [19:0] DRAIN_CYCLES = 2 * SYSTOLIC_ARRAY_DIM + 1;
 localparam [19:0] SHIFT_CYCLES = SYSTOLIC_ARRAY_DIM;
 
 reg [1:0]  state;
@@ -47,10 +49,18 @@ reg [19:0] inner_dimension_ctr;
 wire [19:0] n_inner_dimension_ctr = inner_dimension_ctr - 20'd1;
 
 // Only consume activation and weight beats simultaneously while in ST_GO.
+// An accepted beat is first captured in the input register `slot_*` and enters
+// the mesh one cycle later, so the mesh never sees the external valid/data
+// signals combinationally: the path from the producer (e.g. a FIFO read port)
+// ends at a register, and the path through the multiply-accumulate of the first
+// PE starts at one.
 // Global step_en freezes both skew shift registers and all PEs on input bubbles,
 // preserving exact systolic wavefront alignment, and shifts zeros during ST_DRAIN.
 wire go_fire      = (state == ST_GO) && act_valid && wgt_valid;
-wire step_en      = go_fire || (state == ST_DRAIN);
+reg                                                slot_valid;
+reg [(SYSTOLIC_ARRAY_DIM * DATA_WIDTH_BITS - 1):0] slot_act;
+reg [(SYSTOLIC_ARRAY_DIM * DATA_WIDTH_BITS - 1):0] slot_wgt;
+wire step_en      = slot_valid || (state == ST_DRAIN);
 wire shift_out_en = (state == ST_SHIFT) && accumulator_out_ready;
 wire sr_rst       = rst || ctrl_start_matmul;
 
@@ -58,6 +68,18 @@ assign accumulator_out_valid = (state == ST_SHIFT);
 assign ctrl_start_ready      = (state == ST_IDLE);
 assign wgt_ready             = go_fire;
 assign act_ready             = go_fire;
+
+always @(posedge clk) begin
+  if (sr_rst) begin
+    slot_valid <= 1'b0;
+    slot_act   <= {(SYSTOLIC_ARRAY_DIM * DATA_WIDTH_BITS){1'b0}};
+    slot_wgt   <= {(SYSTOLIC_ARRAY_DIM * DATA_WIDTH_BITS){1'b0}};
+  end else begin
+    slot_valid <= go_fire;
+    slot_act   <= go_fire ? act_in : {(SYSTOLIC_ARRAY_DIM * DATA_WIDTH_BITS){1'b0}};
+    slot_wgt   <= go_fire ? wgt_in : {(SYSTOLIC_ARRAY_DIM * DATA_WIDTH_BITS){1'b0}};
+  end
+end
 
 always @(posedge clk) begin
   if (rst) begin
@@ -119,12 +141,10 @@ end
 generate
   genvar i, j;
   for (i = 0; i < SYSTOLIC_ARRAY_DIM; i = i + 1) begin : gen_row
-    wire [(DATA_WIDTH_BITS - 1):0] wgt_slice = wgt_in[((i + 1) * DATA_WIDTH_BITS) - 1 -: DATA_WIDTH_BITS];
-    wire [(DATA_WIDTH_BITS - 1):0] act_slice = act_in[((i + 1) * DATA_WIDTH_BITS) - 1 -: DATA_WIDTH_BITS];
-
-    wire [(DATA_WIDTH_BITS - 1):0] wgt_feed = go_fire ? wgt_slice : {DATA_WIDTH_BITS{1'b0}};
-    wire [(DATA_WIDTH_BITS - 1):0] act_feed = go_fire ? act_slice : {DATA_WIDTH_BITS{1'b0}};
-    wire                           in_valid = go_fire;
+    // Already zero when no beat was accepted (see the input register above).
+    wire [(DATA_WIDTH_BITS - 1):0] wgt_feed = slot_wgt[((i + 1) * DATA_WIDTH_BITS) - 1 -: DATA_WIDTH_BITS];
+    wire [(DATA_WIDTH_BITS - 1):0] act_feed = slot_act[((i + 1) * DATA_WIDTH_BITS) - 1 -: DATA_WIDTH_BITS];
+    wire                           in_valid = slot_valid;
 
     assign accumulator_out[(i + 1) * DATA_WIDTH_BITS - 1 -: DATA_WIDTH_BITS] = out_shifts[i][0];
     assign out_shifts[i][SYSTOLIC_ARRAY_DIM] = {DATA_WIDTH_BITS{1'b0}};
