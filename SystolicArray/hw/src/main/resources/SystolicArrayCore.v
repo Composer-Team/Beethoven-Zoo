@@ -99,19 +99,19 @@ localparam WEIGHT_QUEUE_DEPTH = 8;        // depth of the FIFO buffering scratch
 
 // A command's ready/valid handshake "fires" the cycle both sides assert their signal -
 // that's the cycle its argument fields are actually consumed.
-wire cmd_fire = ???;
+wire cmd_fire = cmd_matmul_valid && cmd_matmul_ready;
 wire winit_fire = cmd_init_weights_valid && cmd_init_weights_ready;
 
 // Kick off both DMA streams the same cycle a "matmul" command fires: the writer (vec_out)
 // reserves space for the SYSTOLIC_ARRAY_DIM x SYSTOLIC_ARRAY_DIM result up front, and the
 // reader (activations) starts streaming the activation matrix in immediately.
 assign vec_out_req_valid = cmd_fire;
-assign vec_out_req_len = (??? * (DATA_WIDTH_BITS / 8));
-assign vec_out_req_addr_address = ???;
+assign vec_out_req_len = (SYSTOLIC_ARRAY_DIM * SYSTOLIC_ARRAY_DIM * (DATA_WIDTH_BITS / 8));
+assign vec_out_req_addr_address = cmd_matmul_out_addr_address;
 
 assign activations_req_valid = cmd_fire;
-assign activations_req_len = ??? * (DATA_WIDTH_BITS / 8);
-assign activations_req_addr_address = ???;
+assign activations_req_len = (DATA_WIDTH_BITS / 8) * SYSTOLIC_ARRAY_DIM * cmd_matmul_inner_dimension;
+assign activations_req_addr_address = cmd_matmul_act_addr_address;
 
 // This core never writes the scratchpad's contents back to memory, so the writeback DMA port
 // is permanently tied off.
@@ -160,8 +160,11 @@ assign WeightScratchpad_init_len = storedInnerDim * (SYSTOLIC_ARRAY_DIM * (DATA_
 
 // Only accept a new "matmul" command when idle on both FSMs and both DMA streams can take a
 // new request (back-pressure from the memory-side queues feeds straight back to the host).
-assign cmd_matmul_ready = ???;
-assign resp_matmul_valid = ???;
+assign cmd_matmul_ready = state == `IDLE
+        && winit_state == `WINIT_IDLE
+        && activations_req_ready
+        && vec_out_req_ready;
+assign resp_matmul_valid = state == `RESPONSE;
 
 assign cmd_init_weights_ready = winit_state == `WINIT_IDLE && state == `IDLE;
 assign resp_init_weights_valid = winit_state == `WINIT_RESP;
@@ -231,21 +234,21 @@ SystolicArray #(.DATA_WIDTH_BITS(DATA_WIDTH_BITS), .FRAC_BITS(FRAC_BITS), .INT_B
   .clk(clock),
   .rst(areset),
 
-  .act_in(???),
-  .act_valid(???),
-  .act_ready(???),
+  .act_in(activations_data),
+  .act_valid(activations_data_valid),
+  .act_ready(activations_data_ready),
 
   .wgt_in(wgt_queue_deq_data),
   .wgt_valid(wgt_queue_deq_valid),
   .wgt_ready(wgt_queue_deq_ready),
 
-  .accumulator_out(???),
-  .accumulator_out_valid(???),
-  .accumulator_out_ready(???),
+  .accumulator_out(vec_out_data),
+  .accumulator_out_valid(vec_out_data_valid),
+  .accumulator_out_ready(vec_out_data_ready),
 
-  .ctrl_start_matmul(???),
+  .ctrl_start_matmul(cmd_fire),
   .ctrl_start_ready(sa_idle),
-  .ctrl_inner_dimension(???)
+  .ctrl_inner_dimension(cmd_matmul_inner_dimension)
 );
 
 // Top-level matmul FSM (see state diagram in the `define block above): advances from GO to
@@ -256,15 +259,15 @@ always @(posedge clock) begin
     state <= `IDLE;
   end else begin
     if (state == `IDLE) begin
-      if (???) begin
+      if (cmd_fire) begin
         state <= `GO;
       end
     end else if (state == `GO) begin
-      if (sa_idle && ???) begin
+      if (sa_idle && vec_out_req_ready && vec_out_isFlushed) begin
         state <= `RESPONSE;
       end
     end else if (state == `RESPONSE) begin
-      if (???) begin
+      if (resp_matmul_ready) begin
         state <= `IDLE;
       end
     end

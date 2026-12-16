@@ -19,7 +19,7 @@ target = "aupzu3"
 simulator = "verilator"
 
 [platform.aupzu3]
-dram-size-gb = 4
+dram-size-gb = 8
 memory-channels = 1
 clock-rate-mhz = 100
 

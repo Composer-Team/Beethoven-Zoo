@@ -14,10 +14,12 @@ version = "latest.integration"
 src-dir = "sw"
 
 [platform]
-target = "default"
+target = "aupzu3"
 simulator = "icarus"
 
-[platform.default]
+[platform.aupzu3]
+dram-size-gb = 4
+memory-channels = 1
 clock-rate-mhz = 100
 
 [build]
